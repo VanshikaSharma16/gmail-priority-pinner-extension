@@ -1,2 +1,1 @@
-# gmailPinner
 # gmailPinnerFinal
