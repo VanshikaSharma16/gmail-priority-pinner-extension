@@ -1,23 +1,35 @@
 {
   "manifest_version": 3,
-  "name": "Gmail Pin Extension",
-  "version": "1.0",
-  "description": "Pin important emails in Gmail",
-  "permissions": ["storage", "activeTab", "scripting"],
+  "name": "Gmail Pin",
+  "version": "2.0.0",
+  "description": "Pin important emails to the top of your Gmail inbox.",
+  "permissions": ["storage", "contextMenus", "alarms"],
   "host_permissions": ["https://mail.google.com/*"],
   "action": {
     "default_popup": "popup.html",
     "default_title": "Gmail Pin"
   },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
   "content_scripts": [
     {
       "matches": ["https://mail.google.com/*"],
-      "js": ["content.js"],
+      "js": ["shared.js", "content.js"],
       "run_at": "document_idle"
     }
   ],
   "background": {
     "service_worker": "background.js"
+  },
+  "commands": {
+    "toggle-pin": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Pin or unpin the email under the mouse pointer"
+    }
   },
   "icons": {
     "16": "icons/icon16.png",

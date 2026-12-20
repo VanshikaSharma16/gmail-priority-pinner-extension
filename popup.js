@@ -1,129 +1,153 @@
-document.addEventListener('DOMContentLoaded', () => {
-    loadPinnedEmailsPopup();
+// Gmail Pin popup. Reads pins straight from chrome.storage.sync and re-renders on change.
+(function () {
+    'use strict';
 
-    const refreshButton = document.getElementById('refreshButton');
-    if (refreshButton) {
-        refreshButton.addEventListener('click', () => {
-            chrome.tabs.query({url: "*://mail.google.com/*"}, (tabs) => {
-                if (tabs.length > 0) {
-                    chrome.tabs.sendMessage(tabs[0].id, {action: "updateRequested"}, (response) => {
-                        if (chrome.runtime.lastError) {
-                            console.log('Gmail Pin: Could not send message to content script');
-                        }
-                    });
-                }
+    const GP = window.GmailPin;
+    const GMAIL_URL = 'https://mail.google.com/*';
+
+    // ---- talking to Gmail tabs ----
+
+    function queryGmailTabs() {
+        return new Promise(resolve => chrome.tabs.query({ url: GMAIL_URL }, tabs => resolve(tabs || [])));
+    }
+
+    function sendToTab(tabId, message) {
+        return new Promise(resolve => {
+            chrome.tabs.sendMessage(tabId, message, response => {
+                if (chrome.runtime.lastError) return resolve(null);
+                resolve(response || null);
             });
-            loadPinnedEmailsPopup();
         });
     }
 
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-        if (request.action === "updatePopup") {
-            loadPinnedEmailsPopup();
-            sendResponse({status: "done"});
-        }
-        return true; // Required for async response
-    });
-});
+    // [{ tab, account }] for every Gmail tab whose content script answers.
+    async function gmailTabsWithAccounts() {
+        const tabs = await queryGmailTabs();
+        const results = await Promise.all(tabs.map(async tab => {
+            const r = await sendToTab(tab.id, { action: 'getAccount' });
+            return { tab, account: r && r.account };
+        }));
+        return results.filter(r => r.account);
+    }
 
-function loadPinnedEmailsPopup() {
-    chrome.storage.local.get(['pinnedEmails'], (result) => {
-        const pinnedEmails = result.pinnedEmails || [];
-        const emailList = document.getElementById('pinnedEmailsList');
-        if (!emailList) return;
-        if (pinnedEmails.length === 0) {
-            emailList.innerHTML = '<div class="empty-state">No emails pinned yet</div>';
+    function focusTab(tab) {
+        chrome.tabs.update(tab.id, { active: true });
+        chrome.windows.update(tab.windowId, { focused: true });
+    }
+
+    async function openPin(account, pin) {
+        const tabs = await gmailTabsWithAccounts();
+        const match = tabs.find(t => t.account === account);
+        if (match) {
+            await sendToTab(match.tab.id, { action: 'openPin', pinId: pin.id });
+            focusTab(match.tab);
+        } else {
+            chrome.tabs.create({ url: GP.threadUrl(pin) });
+        }
+        window.close();
+    }
+
+    async function unpin(account, pinId) {
+        const pins = await GP.getPins(account);
+        await GP.savePins(account, pins.filter(p => p.id !== pinId));
+        // storage.onChanged re-renders this popup and updates every Gmail tab.
+    }
+
+    // ---- rendering ----
+
+    function pinItem(account, pin) {
+        const item = document.createElement('div');
+        item.className = 'email-item';
+
+        const info = document.createElement('div');
+        info.className = 'email-info';
+        info.setAttribute('role', 'button');
+        info.setAttribute('tabindex', '0');
+        info.title = 'Open in Gmail';
+        info.innerHTML = `
+            <div class="email-subject">${GP.escapeHtml(pin.subject)}</div>
+            <div class="email-sender">From: ${GP.escapeHtml(pin.sender)}</div>
+            ${pin.snippet ? `<div class="email-snippet">${GP.escapeHtml(pin.snippet)}</div>` : ''}
+            <div class="email-time">Pinned ${GP.escapeHtml(GP.formatPinnedAt(pin.pinnedAt))}</div>
+        `;
+        const open = e => { e.preventDefault(); openPin(account, pin); };
+        info.addEventListener('click', open);
+        info.addEventListener('keydown', e => {
+            if (e.key === 'Enter' || e.key === ' ') open(e);
+        });
+
+        const button = document.createElement('button');
+        button.className = 'unpin-btn';
+        button.textContent = 'Unpin';
+        button.setAttribute('aria-label', `Unpin ${pin.subject}`);
+        button.addEventListener('click', e => {
+            e.stopPropagation();
+            unpin(account, pin.id);
+        });
+
+        item.append(info, button);
+        return item;
+    }
+
+    async function render() {
+        const [settings, all, tabs] = await Promise.all([
+            GP.getSettings(), GP.getAllPins(), gmailTabsWithAccounts()
+        ]);
+        const list = document.getElementById('pinnedEmailsList');
+        const openAccounts = tabs.map(t => t.account);
+
+        document.getElementById('noGmailNotice').hidden = tabs.length > 0;
+
+        // Accounts open in a tab come first.
+        const accounts = Object.keys(all).sort((a, b) => {
+            const ia = openAccounts.indexOf(a), ib = openAccounts.indexOf(b);
+            return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+        });
+
+        const total = accounts.reduce((n, a) => n + all[a].length, 0);
+        const countLabel = accounts.length <= 1
+            ? `${total}/${settings.maxPins}`
+            : `${total} pinned`;
+        document.getElementById('pinCount').textContent = total ? countLabel : '';
+
+        list.innerHTML = '';
+        if (!total) {
+            list.innerHTML = '<div class="empty-state">No emails pinned yet</div>';
             return;
         }
-        emailList.innerHTML = '';
-        pinnedEmails.slice().reverse().forEach((email) => {
-            const item = document.createElement('div');
-            item.className = 'email-item';
-            item.setAttribute('data-email-id', email.id);
-            const snippetHtml = email.snippet ? `<div class="email-snippet" title="${escapeHtml(email.snippet)}">${escapeHtml(email.snippet)}</div>` : '';
-            const pinnedAt = email.pinnedAt || email.timestamp;
-            item.innerHTML = `
-                <div class="email-info">
-                    <div class="email-subject" title="${escapeHtml(email.subject)}">${escapeHtml(email.subject)}</div>
-                    <div class="email-sender">From: ${escapeHtml(email.sender)}</div>
-                    ${snippetHtml}
-                    <div class="email-time">Pinned: ${formatTime(pinnedAt)}</div>
-                </div>
-                <button class="unpin-btn" data-id="${escapeHtml(email.id)}">Unpin</button>
-            `;
-            emailList.appendChild(item);
-            
-            // Make email item clickable (except when clicking unpin button)
-            const emailInfo = item.querySelector('.email-info');
-            if (emailInfo) {
-                emailInfo.style.cursor = 'pointer';
-                emailInfo.addEventListener('click', function(e) {
-                    e.stopPropagation();
-                    navigateToEmail(email.id);
-                });
+
+        accounts.forEach(account => {
+            if (accounts.length > 1) {
+                const heading = document.createElement('div');
+                heading.className = 'account-heading';
+                heading.textContent = `${account} (${all[account].length}/${settings.maxPins})`;
+                list.appendChild(heading);
             }
+            all[account].forEach(pin => list.appendChild(pinItem(account, pin)));
         });
+    }
 
-        const unpinButtons = document.getElementsByClassName('unpin-btn');
-        Array.from(unpinButtons).forEach(button => {
-            button.addEventListener('click', function(e) {
-                e.stopPropagation();
-                const emailId = this.getAttribute('data-id');
-                unpinEmail(emailId);
-            });
+    function showShortcut() {
+        if (!chrome.commands || !chrome.commands.getAll) return;
+        chrome.commands.getAll(commands => {
+            const cmd = (commands || []).find(c => c.name === 'toggle-pin');
+            const el = document.getElementById('shortcutKey');
+            if (el) el.textContent = (cmd && cmd.shortcut) || 'a shortcut (set one in chrome://extensions/shortcuts)';
         });
-    });
-}
+    }
 
-function unpinEmail(emailId) {
-    chrome.storage.local.get(['pinnedEmails'], (result) => {
-        const pinnedEmails = result.pinnedEmails || [];
-        const updated = pinnedEmails.filter(e => e.id !== emailId);
-        chrome.storage.local.set({ pinnedEmails: updated }, () => {
-            chrome.tabs.query({url: "*://mail.google.com/*"}, (tabs) => {
-                if (tabs.length > 0) {
-                    chrome.tabs.sendMessage(tabs[0].id, {action: "emailUnpinned", emailId: emailId}, (response) => {
-                        if (chrome.runtime.lastError) {
-                            console.log('Gmail Pin: Could not send message to content script');
-                        }
-                    });
-                }
-            });
-            loadPinnedEmailsPopup();
+    document.addEventListener('DOMContentLoaded', () => {
+        document.getElementById('settingsButton').addEventListener('click', () => {
+            chrome.runtime.openOptionsPage();
         });
+        document.getElementById('openGmailButton').addEventListener('click', () => {
+            chrome.tabs.create({ url: 'https://mail.google.com/' });
+            window.close();
+        });
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area === 'sync') render();
+        });
+        showShortcut();
+        GP.pruneAllExpired().finally(render);
     });
-}
-
-function escapeHtml(text) {
-    if (!text) return '';
-    return text.replace(/&/g, "&amp;")
-               .replace(/</g, "&lt;")
-               .replace(/>/g, "&gt;")
-               .replace(/"/g, "&quot;")
-               .replace(/'/g, "&#039;");
-}
-
-function formatTime(timestamp) {
-    if (!timestamp) return 'Just now';
-    const date = new Date(timestamp);
-    if (isNaN(date.getTime())) return 'Just now';
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function navigateToEmail(emailId) {
-    chrome.tabs.query({url: "*://mail.google.com/*"}, (tabs) => {
-        if (tabs.length > 0) {
-            chrome.tabs.sendMessage(tabs[0].id, {action: "navigateToEmail", emailId: emailId}, (response) => {
-                if (chrome.runtime.lastError) {
-                    console.log('Gmail Pin: Could not send message to content script');
-                } else {
-                    // Focus the Gmail tab
-                    chrome.tabs.update(tabs[0].id, {active: true});
-                }
-            });
-        } else {
-            // Open Gmail in a new tab if not already open
-            chrome.tabs.create({url: "https://mail.google.com"});
-        }
-    });
-}
+})();
